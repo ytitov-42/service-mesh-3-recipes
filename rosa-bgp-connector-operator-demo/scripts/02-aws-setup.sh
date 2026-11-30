@@ -82,6 +82,11 @@ VPC_ID=$(aws ec2 describe-instances --region "$REGION" --instance-ids $INSTANCE_
   --query 'Reservations[0].Instances[0].VpcId' --output text)
 VPC_CIDR=$(aws ec2 describe-vpcs --region "$REGION" --vpc-ids "$VPC_ID" \
   --query 'Vpcs[0].CidrBlock' --output text)
+# Primary + secondary associations — overlapping any of them blackholes via VPC local routes.
+VPC_CIDRS=$(aws ec2 describe-vpcs --region "$REGION" --vpc-ids "$VPC_ID" \
+  --query 'Vpcs[0].CidrBlockAssociationSet[].CidrBlock' --output text 2>/dev/null \
+  | tr '\t' ' ')
+[ -n "$VPC_CIDRS" ] || VPC_CIDRS="$VPC_CIDR"
 
 # All router nodes' groups, not just the first — if they differ, rules applied to one group
 # leave the other nodes' BGP sessions permanently down.
@@ -89,7 +94,7 @@ VPC_CIDR=$(aws ec2 describe-vpcs --region "$REGION" --vpc-ids "$VPC_ID" \
 WORKER_SGS=$(aws ec2 describe-instances --region "$REGION" --instance-ids $INSTANCE_IDS \
   --query 'Reservations[].Instances[].SecurityGroups[].GroupId' --output text | tr '\t' '\n' | sort -u | tr '\n' ' ')
 
-info "VPC      : $VPC_ID ($VPC_CIDR)"
+info "VPC      : $VPC_ID ($VPC_CIDRS)"
 info "subnets  : $ROUTER_SUBNETS"
 info "sec grps : $WORKER_SGS"
 [ "$(printf '%s' "$WORKER_SGS" | wc -w)" -eq 1 ] || \
@@ -97,10 +102,12 @@ info "sec grps : $WORKER_SGS"
 
 # The check the whole design rests on. The VPC's local route is undeletable and always beats
 # a propagated BGP route, so an overlapping CUDN prefix blackholes instead of working.
-if cidr_overlap "$CUDN_CIDR" "$VPC_CIDR"; then
-  fail_ref "CUDN_CIDR $CUDN_CIDR overlaps the VPC CIDR $VPC_CIDR" "Why not an address from the VPC CIDR?"
-fi
-ok "CUDN prefix $CUDN_CIDR does not overlap the VPC"
+for c in $VPC_CIDRS; do
+  [ -n "$c" ] || continue
+  refuse_overlap "$CUDN_CIDR" "$c" \
+    "CUDN_CIDR $CUDN_CIDR overlaps VPC CIDR $c — choose a prefix outside the VPC in config.env and re-run (example: 192.168.100.0/24)"
+done
+ok "CUDN prefix $CUDN_CIDR does not overlap the VPC ($VPC_CIDRS)"
 
 # ---------------------------------------------------------------------------- route server
 step "Route Server"
@@ -323,6 +330,7 @@ if [ "$DRY_RUN" != "true" ]; then
   save_var "$HANDBACK_FILE" ROLE_ARN       "$ROLE_ARN"
   save_var "$HANDBACK_FILE" VPC_ID         "$VPC_ID"
   save_var "$HANDBACK_FILE" VPC_CIDR       "$VPC_CIDR"
+  save_var "$HANDBACK_FILE" VPC_CIDRS      "$VPC_CIDRS"
   save_var "$HANDBACK_FILE" WORKER_SGS     "$WORKER_SGS"
   save_var "$HANDBACK_FILE" ROUTE_TABLES   "$ROUTE_TABLES"
   save_var "$HANDBACK_FILE" ROUTER_SUBNETS "$ROUTER_SUBNETS"

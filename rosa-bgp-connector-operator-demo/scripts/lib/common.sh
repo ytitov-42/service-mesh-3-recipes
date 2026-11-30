@@ -82,13 +82,19 @@ save_var() {     # save_var <file> <NAME> <value>
 }
 
 # ---- networking helpers ------------------------------------------------------
-# returns 0 (true) when the two CIDRs overlap
+# IPv4 dotted-quad → unsigned integer (bash-arithmetic safe).
+_ipv4_to_uint() {
+  local IFS=.
+  # shellcheck disable=SC2086
+  set -- $1
+  [ $# -eq 4 ] || return 1
+  printf '%u' $(( 10#$1 * 16777216 + 10#$2 * 65536 + 10#$3 * 256 + 10#$4 ))
+}
+
+# returns 0 (true) when the two CIDRs overlap, 1 when not, 2 when check impossible
 cidr_overlap() {
-  if ! command -v python3 >/dev/null 2>&1; then
-    warn "python3 not available — skipping overlap check for $1 vs $2. Verify by hand."
-    return 1
-  fi
-  python3 - "$1" "$2" <<'PY'
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$1" "$2" <<'PY'
 import ipaddress, sys
 try:
     a = ipaddress.ip_network(sys.argv[1], strict=False)
@@ -98,6 +104,42 @@ except ValueError as e:
     sys.exit(2)
 sys.exit(0 if a.overlaps(b) else 1)
 PY
+    return $?
+  fi
+
+  # IPv4-only fallback (OpenShift Web Terminal often has no python3).
+  local a_ip a_pfx b_ip b_pfx a_int b_int a_mask b_mask a_net b_net
+  case "$1" in */*) a_ip="${1%/*}"; a_pfx="${1#*/}" ;; *) return 2 ;; esac
+  case "$2" in */*) b_ip="${2%/*}"; b_pfx="${2#*/}" ;; *) return 2 ;; esac
+  [[ "$a_ip" == *:* || "$b_ip" == *:* ]] && return 2
+  [[ "$a_pfx" =~ ^[0-9]+$ && "$b_pfx" =~ ^[0-9]+$ ]] || return 2
+  [ "$a_pfx" -le 32 ] && [ "$b_pfx" -le 32 ] || return 2
+  a_int=$(_ipv4_to_uint "$a_ip") || return 2
+  b_int=$(_ipv4_to_uint "$b_ip") || return 2
+  if [ "$a_pfx" -eq 0 ]; then a_mask=0; else a_mask=$(( (0xFFFFFFFF << (32 - a_pfx)) & 0xFFFFFFFF )); fi
+  if [ "$b_pfx" -eq 0 ]; then b_mask=0; else b_mask=$(( (0xFFFFFFFF << (32 - b_pfx)) & 0xFFFFFFFF )); fi
+  a_net=$(( a_int & a_mask ))
+  b_net=$(( b_int & b_mask ))
+  # Overlap if each network address lies in the other network.
+  if [ $(( a_net & b_mask )) -eq "$b_net" ] || [ $(( b_net & a_mask )) -eq "$a_net" ]; then
+    return 0
+  fi
+  return 1
+}
+
+# Abort when <cudn> overlaps <other>, or when the check cannot run.
+# refuse_overlap <cudn> <other> <concise-reason>
+refuse_overlap() {
+  local cudn="$1" other="$2" reason="$3" rc
+  set +e
+  cidr_overlap "$cudn" "$other"
+  rc=$?
+  set -e
+  case "$rc" in
+    0) fail "$reason" ;;
+    1) return 0 ;;
+    *) fail "cannot verify $cudn vs $other (need python3 or IPv4 CIDRs) — refusing to continue" ;;
+  esac
 }
 
 # returns 0 when <ip> falls inside <cidr>, 1 when not, 2 when check unavailable

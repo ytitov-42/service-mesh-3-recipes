@@ -319,6 +319,7 @@ Keep these in mind if you fork or debug older copies:
 | Re-running `91` while RS is `deleting`/`deleted` | Treat those states as success; delete only when still live |
 | `03` used `python3` for CSV waits | Web Terminal has no python; waits use `oc`/`grep` only |
 | CloudShell / Web Terminal idle kill mid-wait | Tap CloudShell during waits; `wtoctl set timeout 2h` before `03` |
+| CUDN inside VPC CIDR (e.g. `172.20.64.0/24` in `172.20.0.0/16`) | `02` and `03` refuse with a short overlap error; pick a non-VPC prefix |
 
 ---
 

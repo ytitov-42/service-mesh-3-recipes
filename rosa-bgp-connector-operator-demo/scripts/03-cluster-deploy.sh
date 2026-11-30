@@ -193,6 +193,19 @@ fi
 # ---------------------------------------------------------------------------- network
 step "Namespace and BGPRouting"
 
+# Re-check here: CUDN often changes in config.env after 02, and 03 never used to stop on VPC overlap.
+VPC_CHECK="${VPC_CIDRS:-${VPC_CIDR:-}}"
+if [ -z "$VPC_CHECK" ]; then
+  warn "handback.env has no VPC_CIDR(S) — cannot re-validate CUDN vs VPC before BGPRouting"
+else
+  for c in $VPC_CHECK; do
+    [ -n "$c" ] || continue
+    refuse_overlap "$CUDN_CIDR" "$c" \
+      "CUDN_CIDR $CUDN_CIDR overlaps VPC CIDR $c — fix config.env and re-run 03 (do not use an address inside the VPC; use something like in example: 192.168.100.0/24)"
+  done
+  ok "CUDN $CUDN_CIDR does not overlap VPC ($VPC_CHECK)"
+fi
+
 if [ "$DRY_RUN" = "true" ]; then
   info "[dry] would create namespace $DEMO_NAMESPACE and BGPRouting $BGPROUTING_NAME"
 else

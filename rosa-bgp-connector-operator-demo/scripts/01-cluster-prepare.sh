@@ -83,13 +83,13 @@ info "pod     : $POD_CIDRS"
 info "service : $SVC_CIDRS"
 
 # An overlap does not fail at apply time — it fails later as unexplained traffic loss, so it
-# is worth refusing to continue rather than warning.
+# is worth refusing to continue rather than warning. Fail closed if the check cannot run.
 for c in $POD_CIDRS $SVC_CIDRS; do
-  if cidr_overlap "$CUDN_CIDR" "$c"; then
-    fail_ref "CUDN_CIDR $CUDN_CIDR overlaps the cluster range $c" "VPC and address design"
-  fi
+  [ -n "$c" ] || continue
+  refuse_overlap "$CUDN_CIDR" "$c" \
+    "CUDN_CIDR $CUDN_CIDR overlaps cluster range $c — pick a free prefix in config.env (example: 192.168.100.0/24)"
 done
-ok "no overlap with pod or service networks (VPC CIDR is checked in script 02)"
+ok "no overlap with pod or service networks (VPC CIDR is checked in script 02, again in 03)"
 
 # ---------------------------------------------------------------------------- router nodes
 step "Selecting BGP router nodes"
