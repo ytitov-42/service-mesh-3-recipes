@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 #
 # ROLE: cluster admin (oc)          RUN ORDER: 3 of 3
+# WHERE: OpenShift Web Terminal (oc already logged in). Does NOT need aws / CloudShell.
 #
 # Consumes state/handback.env from the AWS owner and deploys everything cluster-side:
 # operator, BGPCloudConfiguration, CUDN via BGPRouting, and the demo VM. Stops at each
 # checkpoint rather than racing ahead, because a failure three steps later is much harder
 # to attribute than a failure here.
+#
+# Web Terminal idle timeout defaults to ~15m; CNV install can exceed that. Before a long
+# run:  wtoctl set timeout 2h
 #
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
@@ -14,12 +18,16 @@ usage() {
   cat <<'USAGE'
 Usage: 03-cluster-deploy.sh [options]
 
+  Intended host: OpenShift Web Terminal (cluster-admin oc session).
+  Needs: config.env + state/handback.env from script 02. No aws CLI required.
+
   --skip-vm      Deploy networking only (no CNV install, no VirtualMachine)
   --dry-run      Print what would change, change nothing
   --yes          Do not prompt
   -h, --help     This text
 
   Without --skip-vm, OpenShift Virtualization is installed automatically if missing.
+  Tip: wtoctl set timeout 2h   # Web Terminal default idle kill is ~15 minutes
 USAGE
 }
 
@@ -38,6 +46,11 @@ DRY_RUN="${DRY_RUN:-false}"; ASSUME_YES="${ASSUME_YES:-false}"
 load_config
 load_state "$HANDBACK_FILE" "handback file from the AWS owner"
 require_oc_login
+# Keep this script web-terminal friendly: only oc/awk/grep/sed — no python3, no aws.
+if command -v aws >/dev/null 2>&1; then
+  info "aws CLI is present but unused here — cluster deploy is oc-only"
+fi
+warn "OpenShift Web Terminal idles out (~15m by default). For CNV installs run: wtoctl set timeout 2h"
 
 [ -n "${RS_ID:-}" ]    || fail "handback.env has no RS_ID"
 [ -n "${ROLE_ARN:-}" ] || fail "handback.env has no ROLE_ARN"
@@ -107,13 +120,8 @@ EOF
   info "waiting for the CSV to reach Succeeded"
   for _ in $(seq 1 "$WAIT_ATTEMPTS"); do
     # Match this package only — other CSVs can appear in the namespace and are not success.
-    PHASE=$(oc get csv -n "$OPERATOR_NS" -o json 2>/dev/null \
-      | python3 -c 'import json,sys
-items=json.load(sys.stdin).get("items",[])
-for i in items:
-  if i.get("metadata",{}).get("name","").startswith("bgp-cloud-connector."):
-    print(i.get("status",{}).get("phase",""))
-    break' 2>/dev/null || true)
+    # Pure oc/grep (no python3) so this works in the OpenShift Web Terminal image.
+    PHASE=$(csv_phase "$OPERATOR_NS" '^bgp-cloud-connector\.')
     [ "$PHASE" = "Succeeded" ] && break
     info "bgp-cloud-connector CSV phase: ${PHASE:-<none>}"
     sleep "$WAIT_INTERVAL"
@@ -289,14 +297,8 @@ EOF
   # operator CSV + HyperConverged CRD first, then apply HCO, then wait for VMs.
   info "waiting for kubevirt-hyperconverged CSV Succeeded (and HyperConverged CRD)"
   for _ in $(seq 1 "$WAIT_ATTEMPTS"); do
-    phase=$(oc get csv -n "$ns" -o json 2>/dev/null \
-      | python3 -c 'import json,sys
-items=json.load(sys.stdin).get("items",[])
-for i in items:
-  name=i.get("metadata",{}).get("name","").lower()
-  if "kubevirt-hyperconverged" in name or "hco-operator" in name:
-    print(i.get("status",{}).get("phase",""))
-    break' 2>/dev/null || true)
+    # No python3 — Web Terminal tooling image is oc-centric.
+    phase=$(csv_phase "$ns" 'kubevirt-hyperconverged|hco-operator')
     if [ "$phase" = "Succeeded" ] && oc get crd hyperconvergeds.hco.kubevirt.io >/dev/null 2>&1; then
       break
     fi
@@ -459,12 +461,17 @@ EOF
     [ -n "${VM_IP:-}" ] || fail "VM never reported an address — check 'oc describe vmi $VM_NAME -n $DEMO_NAMESPACE'"
 
     # The decisive check. A pod-network address means the namespace labelling was wrong and
-    # the VM silently attached to the default network.
-    if ip_in_cidr "$VM_IP" "$CUDN_CIDR"; then
-      ok "VM address $VM_IP is inside $CUDN_CIDR"
-    else
-      fail_ref "VM address $VM_IP is NOT in $CUDN_CIDR — it attached to the pod network" "Section 5, Checkpoint 2"
-    fi
+    # the VM silently attached to the default network. python3 is optional (Web Terminal
+    # often lacks it) — without it we only warn rather than invent a wrong failure.
+    set +e
+    ip_in_cidr "$VM_IP" "$CUDN_CIDR"
+    ip_rc=$?
+    set -e
+    case "$ip_rc" in
+      0) ok "VM address $VM_IP is inside $CUDN_CIDR" ;;
+      1) fail_ref "VM address $VM_IP is NOT in $CUDN_CIDR — it attached to the pod network" "Section 5, Checkpoint 2" ;;
+      *) warn "python3 not available — could not verify $VM_IP ∈ $CUDN_CIDR; check manually" ;;
+    esac
 
     # A claim must exist, otherwise the address is not durable and the stability claim you
     # make to the customer would be false.

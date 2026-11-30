@@ -52,11 +52,11 @@ When you finish:
 
 **Main demo path:** **01 → 02 → 03 → 04**. Then **05** for the live ping/curl; **90 → 91** to tear down.
 
-| Script | Who | Needs | Does |
+| Script | Who / where | Needs | Does |
 |---|---|---|---|
-| **`01-cluster-prepare.sh`** | cluster admin | `oc` | Preflight, label routers, write `state/handoff.env` |
-| **`02-aws-setup.sh`** | AWS owner | `aws` (EC2 + IAM) | Route Server, endpoints, SG, IAM role → `state/handback.env` |
-| **`03-cluster-deploy.sh`** | cluster admin | `oc` | BGP operator, CNV (if VM), BGP CRs, demo VM |
+| **`01-cluster-prepare.sh`** | cluster admin (`oc`) | `oc` | Preflight, label routers, write `state/handoff.env` |
+| **`02-aws-setup.sh`** | AWS owner — **AWS CloudShell** | `aws` v2 (EC2 + IAM + Route Server) | Route Server, endpoints, SG, IAM role → `state/handback.env` |
+| **`03-cluster-deploy.sh`** | cluster admin — **OpenShift Web Terminal** | `oc` (no `aws`, no `python3`) | BGP operator, CNV (if VM), BGP CRs, demo VM |
 | **`04-verify.sh`** | either | `oc` and/or `aws` | Read-only readiness check |
 | `05-demo-reachability.sh` | either | `aws` (SSM) | Ping/curl VM from the VPC test client |
 | `90-cleanup-cluster.sh` | cluster admin | `oc` | Tear down cluster objects (**first**) |
@@ -183,27 +183,37 @@ Share `config.env` + `handoff.env` with the AWS owner if roles are split.
 
 If you added metal **after** a previous `01` run, re-run `01` so handoff picks up new instance IDs.
 
-### 2. AWS setup (`02`)
+### 2. AWS setup (`02`) — AWS CloudShell
 
 **Goal:** Route Server, endpoints, SG, IAM role (+ optional test client). **Done when:** `state/handback.env` has `RS_ID`, `ROLE_ARN`, route tables.
+
+Run in **AWS CloudShell** in the cluster’s Region. Clone/copy the repo under `$HOME` (only home persists). Upload `config.env` + `state/handoff.env` from script 01. No `oc` needed.
 
 ```bash
 # must succeed (source config.env first, or export REGION)
 aws sts get-caller-identity --region "$REGION"
+aws ec2 help | grep route-server   # CloudShell aws must include Route Server verbs
 
 ./02-aws-setup.sh --dry-run --yes
 # recommended for the demo:
 ./02-aws-setup.sh --yes --with-test-client
 ```
 
+CloudShell ends after ~20–30 minutes of **keyboard** idle even while `aws` is waiting — tap the terminal during endpoint waits. Download/copy `state/handback.env` out when done.
+
 `--with-test-client` launches a small EC2 in a router subnet. It does **not** attach an
 IAM instance profile (privilege decision). Use script 05 with `--ensure-ssm-profile` later.
 
-### 3. Cluster deploy (`03`)
+### 3. Cluster deploy (`03`) — OpenShift Web Terminal
 
 **Goal:** BGP operator + sessions + CUDN (+ CNV/VM unless skipped). **Done when:** BGP Established and (unless `--skip-vm`) demo VM has a CUDN IP.
 
+Run in the **OpenShift Web Terminal** (pre-logged `oc`). Bring `config.env` + `state/handback.env` from script 02. No `aws` CLI required.
+
 ```bash
+# Web Terminal default idle kill is ~15m; CNV install often needs longer:
+wtoctl set timeout 2h
+
 ./03-cluster-deploy.sh --dry-run --yes
 ./03-cluster-deploy.sh --yes
 # networking only (no CNV / no VM):
@@ -307,6 +317,8 @@ Keep these in mind if you fork or debug older copies:
 | Session Manager plugin missing | `05` default uses SendCommand; `--shell` needs the plugin |
 | `disassociate-route-server` → IncorrectState / non-deleted propagation | Disable propagation on each route table first (`91` does this now) |
 | Re-running `91` while RS is `deleting`/`deleted` | Treat those states as success; delete only when still live |
+| `03` used `python3` for CSV waits | Web Terminal has no python; waits use `oc`/`grep` only |
+| CloudShell / Web Terminal idle kill mid-wait | Tap CloudShell during waits; `wtoctl set timeout 2h` before `03` |
 
 ---
 

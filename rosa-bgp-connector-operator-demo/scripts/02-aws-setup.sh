@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
 # ROLE: AWS account owner (aws cli, EC2 + IAM write)        RUN ORDER: 2 of 3
+# WHERE: AWS CloudShell (or any host with a recent awscli v2 + EC2/IAM rights).
 #
 # Consumes state/handoff.env from the cluster admin and builds the AWS side: Route Server,
 # endpoints, route propagation, security group rules and the IAM role the operator assumes.
@@ -11,12 +12,20 @@
 #
 # Every create is idempotent: re-running adopts what already exists rather than duplicating.
 #
+# CloudShell notes:
+#   - Open CloudShell in the SAME Region as the cluster (REGION in config.env).
+#   - Keep the clone under $HOME (only $HOME persists across sessions).
+#   - Idle timeout ~20–30 min; keyboard idle kills the session even if aws is waiting.
+#
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
 
 usage() {
   cat <<'USAGE'
 Usage: 02-aws-setup.sh [options]
+
+  Intended host: AWS CloudShell (Region = config.env REGION).
+  Needs: config.env + state/handoff.env from script 01. No oc / rosa required.
 
   --with-test-client   Also launch a small EC2 instance to test from (SSM-managed)
   --with-ephemeral     Add the ephemeral-port ingress rules for asymmetric return traffic
@@ -41,8 +50,15 @@ DRY_RUN="${DRY_RUN:-false}"; ASSUME_YES="${ASSUME_YES:-false}"
 
 load_config
 load_state "$HANDOFF_FILE" "handoff file from the cluster admin"
-require_cmd aws
-require_aws
+# Clear error if someone opens this in the OpenShift Web Terminal by mistake.
+command -v aws >/dev/null 2>&1 \
+  || fail "aws CLI not found — run 02 in AWS CloudShell (not the OpenShift Web Terminal)"
+require_aws_route_server
+case "${AWS_REGION:-${AWS_DEFAULT_REGION:-}}" in
+  ""|"$REGION") ;;
+  *) warn "shell AWS_REGION=${AWS_REGION:-$AWS_DEFAULT_REGION} differs from config REGION=$REGION — commands use --region $REGION" ;;
+esac
+warn "AWS CloudShell ends ~20–30m of keyboard idle even while aws waits — tap the terminal during long endpoint waits"
 
 [ -n "${INSTANCE_IDS:-}" ] || fail "handoff.env has no INSTANCE_IDS — re-run script 01"
 [ -n "${OIDC:-}" ]         || fail "handoff.env has no OIDC — re-run script 01"
@@ -318,11 +334,12 @@ fi
 step "Done"
 cat <<EOF
 
-  Send this file back to the cluster admin:
+  Send this file back to the cluster admin (OpenShift Web Terminal for script 03):
 
       $HANDBACK_FILE
 
   They run:  ./03-cluster-deploy.sh
+    (tip: wtoctl set timeout 2h before a full CNV install)
 
   Still manual, if on-prem reachability is in scope (see "VPC and address design"):
     - Transit Gateway: add a STATIC route $CUDN_CIDR -> the VPC attachment.

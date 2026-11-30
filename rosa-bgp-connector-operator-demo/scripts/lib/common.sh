@@ -100,9 +100,11 @@ sys.exit(0 if a.overlaps(b) else 1)
 PY
 }
 
-# returns 0 when <ip> falls inside <cidr>
+# returns 0 when <ip> falls inside <cidr>, 1 when not, 2 when check unavailable
 ip_in_cidr() {
-  command -v python3 >/dev/null 2>&1 || return 1
+  if ! command -v python3 >/dev/null 2>&1; then
+    return 2
+  fi
   python3 - "$1" "$2" <<'PY'
 import ipaddress, sys
 try:
@@ -126,6 +128,25 @@ require_aws() {
   require_cmd aws
   aws sts get-caller-identity --region "$REGION" >/dev/null 2>&1 \
     || fail "AWS credentials not usable for region $REGION"
+}
+
+# CloudShell / local aws must speak Route Server (older CLIs quietly lack the verbs).
+require_aws_route_server() {
+  require_aws
+  if ! aws ec2 help 2>/dev/null | grep -qi 'route-server'; then
+    fail "this aws CLI has no Route Server APIs (need a recent awscli v2).
+    In AWS CloudShell: 'sudo yum install -y awscli-2' or install v2 under \$HOME, then hash -r.
+    Check: aws ec2 help | grep route-server"
+  fi
+}
+
+# CSV phase without python3 (OpenShift Web Terminal does not ship python).
+# csv_phase <namespace> <grep -E pattern matching CSV name> -> prints phase or empty
+csv_phase() {
+  local ns="$1" pattern="$2"
+  oc get csv -n "$ns" \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.phase}{"\n"}{end}' 2>/dev/null \
+    | grep -E "$pattern" | head -1 | cut -f2
 }
 
 # ---- Route Server describes --------------------------------------------------
