@@ -59,10 +59,18 @@ case "$OCP_VERSION" in
 esac
 
 # ---------------------------------------------------------------------------- CNV
-if oc get csv -n openshift-cnv 2>/dev/null | grep -qi kubevirt; then
+# Presence here is informational only. Script 03 installs OpenShift Virtualization when
+# creating the demo VM; metal workers are the hard prerequisite on ROSA.
+if oc get csv -n "${CNV_NS:-openshift-cnv}" 2>/dev/null | grep -qi kubevirt \
+   || oc get hyperconverged -n "${CNV_NS:-openshift-cnv}" >/dev/null 2>&1; then
   ok "OpenShift Virtualization present"
 else
-  warn "OpenShift Virtualization not detected in openshift-cnv — script 03 cannot create a VM"
+  warn "OpenShift Virtualization not detected in ${CNV_NS:-openshift-cnv}"
+  info "fix for the demo VM:"
+  info "  1. Ensure metal workers exist (CNV on ROSA needs *.metal) — see README prerequisite"
+  info "  2. Let script 03 install it:  ./03-cluster-deploy.sh --yes"
+  info "     (omit --skip-vm; tip: wtoctl set timeout 2h in the Web Terminal)"
+  info "  Or networking only (no VM):  ./03-cluster-deploy.sh --yes --skip-vm"
 fi
 
 # ---------------------------------------------------------------------------- addressing

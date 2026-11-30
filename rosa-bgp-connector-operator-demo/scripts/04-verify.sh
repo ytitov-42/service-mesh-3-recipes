@@ -74,20 +74,35 @@ if command -v aws >/dev/null 2>&1 && aws sts get-caller-identity --region "$REGI
     EP_OK=$(rs_available_endpoint_count "$RS_ID" 2>/dev/null || echo 0)
     printf '    %s[info]%s Route Server endpoints available: %s\n' "$C_BLU" "$C_RST" "${EP_OK:-0}"
 
-    # The money shot of the demo. If this is empty with healthy sessions, propagation is
-    # missing on that route table rather than BGP being broken.
+    # The money shot of the demo. Prefer handback ROUTE_TABLES; if those miss it (stale
+    # list, or the console table is a different one), fall back to a VPC-wide scan.
     FOUND=0
+    CHECKED="${ROUTE_TABLES:-}"
     for RTB in ${ROUTE_TABLES:-}; do
+      [ -z "$RTB" ] && continue
       if aws ec2 describe-route-tables --region "$REGION" --route-table-ids "$RTB" \
            --query "RouteTables[].Routes[?DestinationCidrBlock=='${CUDN_CIDR}']" \
            --output text 2>/dev/null | grep -q .; then
         FOUND=$((FOUND+1))
       fi
     done
-    if [ "$FOUND" -gt 0 ]; then
-      printf '    %s[pass]%s %s advertised into %s route table(s)\n' "$C_GRN" "$C_RST" "$CUDN_CIDR" "$FOUND"; PASS=$((PASS+1))
+    if [ "$FOUND" -eq 0 ] && [ -n "${VPC_ID:-}" ]; then
+      info "not in handback ROUTE_TABLES — scanning all route tables in $VPC_ID"
+      FOUND=$(aws ec2 describe-route-tables --region "$REGION" \
+        --filters "Name=vpc-id,Values=$VPC_ID" \
+        --query "length(RouteTables[?Routes[?DestinationCidrBlock=='${CUDN_CIDR}']])" \
+        --output text 2>/dev/null || echo 0)
+      CHECKED="all tables in $VPC_ID"
+    fi
+    if [ "${FOUND:-0}" -gt 0 ] 2>/dev/null; then
+      printf '    %s[pass]%s %s present as a route in %s table(s)\n' \
+        "$C_GRN" "$C_RST" "$CUDN_CIDR" "$FOUND"; PASS=$((PASS+1))
     else
-      printf '    %s[FAIL]%s %s is not in any VPC route table\n' "$C_RED" "$C_RST" "$CUDN_CIDR"; FAILED=$((FAILED+1))
+      printf '    %s[FAIL]%s %s not found as DestinationCidrBlock in checked tables (%s)\n' \
+        "$C_RED" "$C_RST" "$CUDN_CIDR" "${CHECKED:-none — empty ROUTE_TABLES/VPC_ID in handback.env}"
+      info "Console can still show the prefix on another table, under a different Region,"
+      info "or after a handback from an older 02 run — re-check REGION=$REGION and re-run 02 if needed."
+      FAILED=$((FAILED+1))
     fi
   else
     warn "no RS_ID in handback.env — AWS checks skipped"
