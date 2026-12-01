@@ -10,6 +10,17 @@
 #
 set -uo pipefail     # deliberately not -e: this script reports failures, it does not abort
 . "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
+. "$(dirname "${BASH_SOURCE[0]}")/lib/diagnose-network.sh"
+
+DIAGNOSE=false
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --diagnose) DIAGNOSE=true; shift ;;
+    -h|--help)
+      echo "Usage: 04-verify.sh [--diagnose]"; exit 0 ;;
+    *) echo "unknown argument: $1" >&2; exit 1 ;;
+  esac
+done
 
 load_config
 [ -f "$HANDBACK_FILE" ] && . "$HANDBACK_FILE"
@@ -114,4 +125,10 @@ fi
 
 step "Summary"
 printf '    passed: %s   failed: %s\n\n' "$PASS" "$FAILED"
+
+# Always diagnose on failure; also when --diagnose is passed (explore "no overlap but broken").
+if [ "$FAILED" -gt 0 ] || [ "$DIAGNOSE" = "true" ]; then
+  print_network_diagnostics
+fi
+
 [ "$FAILED" -eq 0 ] || exit 1

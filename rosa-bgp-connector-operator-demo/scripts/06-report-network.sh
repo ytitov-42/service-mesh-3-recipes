@@ -10,18 +10,22 @@
 #
 set -uo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
+. "$(dirname "${BASH_SOURCE[0]}")/lib/diagnose-network.sh"
 
+DIAGNOSE=false
 usage() {
   cat <<'USAGE'
-Usage: 06-report-network.sh [-h|--help]
+Usage: 06-report-network.sh [--diagnose] [-h|--help]
 
   Read-only network setup report (stdout only).
+  --diagnose   also print VPC-vs-subnet and VM/BGP failure hints
   Needs: config.env. Optional: state/handback.env, oc login, aws credentials.
 USAGE
 }
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --diagnose) DIAGNOSE=true; shift ;;
     -h|--help) usage; exit 0 ;;
     *) fail "unknown argument: $1" ;;
   esac
@@ -253,5 +257,10 @@ printf '  Still manual for on-prem: TGW static route + DX allowed prefix for %s\
 
 printf '\n---\n'
 printf 'Pass/fail checks: ./04-verify.sh\n'
+printf 'With extras:      ./04-verify.sh --diagnose\n'
 printf 'Live ping/curl:   ./05-demo-reachability.sh --yes\n'
 printf '\n'
+
+if [ "$DIAGNOSE" = "true" ]; then
+  print_network_diagnostics
+fi

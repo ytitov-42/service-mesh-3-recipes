@@ -239,7 +239,11 @@ This will:
 
 ```bash
 ./04-verify.sh
+# when something fails (or CUDN does not overlap VPC but still broken):
+./04-verify.sh --diagnose
 ```
+
+`--diagnose` (also auto-runs after any verify failure) explains VPC associated CIDR vs subnet `local` routes, neighbouring TGW routes, virt-schedulable nodes, UDN labels, VMI/IPAMClaim, BGP sessions, and SourceDestCheck.
 
 ### 5. Network report (`06`) — optional
 
@@ -247,6 +251,7 @@ This will:
 
 ```bash
 ./06-report-network.sh
+./06-report-network.sh --diagnose   # same deep network hints as 04 --diagnose
 ```
 
 Uses `oc` when logged in; adds the AWS section when credentials + `handback.env` are available. Not a pass/fail checker — that remains `04`.
