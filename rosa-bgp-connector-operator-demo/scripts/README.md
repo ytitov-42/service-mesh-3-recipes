@@ -47,10 +47,13 @@ When you finish:
                                                   04-verify.sh
                                                          │
                                                          ▼
+                                              06-report-network.sh
+                                                         │
+                                                         ▼
                                               05-demo-reachability.sh
 ```
 
-**Main demo path:** **01 → 02 → 03 → 04**. Then **05** for the live ping/curl; **90 → 91** to tear down.
+**Main demo path:** **01 → 02 → 03 → 04**. Optional **06** report summary; **05** for the live ping/curl; **90 → 91** to tear down.
 
 | Script | Who / where | Needs | Does |
 |---|---|---|---|
@@ -58,6 +61,7 @@ When you finish:
 | **`02-aws-setup.sh`** | AWS owner — **AWS CloudShell** | `aws` v2 (EC2 + IAM + Route Server) | Route Server, endpoints, SG, IAM role → `state/handback.env` |
 | **`03-cluster-deploy.sh`** | cluster admin — **OpenShift Web Terminal** | `oc` (no `aws`, no `python3`) | BGP operator, CNV (if VM), BGP CRs, demo VM |
 | **`04-verify.sh`** | either | `oc` and/or `aws` | Read-only readiness check |
+| **`06-report-network.sh`** | either | `oc` and/or `aws` | Read-only human summary (objects ↔ addresses ↔ AWS) |
 | `05-demo-reachability.sh` | either | `aws` (SSM) | Ping/curl VM from the VPC test client |
 | `90-cleanup-cluster.sh` | cluster admin | `oc` | Tear down cluster objects (**first**) |
 | `91-cleanup-aws.sh` | AWS owner | `aws` | Tear down Route Server / IAM (**second**, stops hourly charge) |
@@ -237,7 +241,17 @@ This will:
 ./04-verify.sh
 ```
 
-### 5. Demo reachability (`05`)
+### 5. Network report (`06`) — optional
+
+**Goal:** human-readable summary of what was set (OpenShift objects ↔ addresses ↔ AWS). **Done when:** stdout lists CUDN, VM IP, BGP path, and Route Server / route tables. Safe to paste into notes or email.
+
+```bash
+./06-report-network.sh
+```
+
+Uses `oc` when logged in; adds the AWS section when credentials + `handback.env` are available. Not a pass/fail checker — that remains `04`.
+
+### 6. Demo reachability (`05`)
 
 **Goal:** prove VPC → VM L3 reachability (no Service/NAT). **Done when:** ping/curl from the VPC test client to the VM IP succeed.
 
@@ -273,7 +287,7 @@ oc get svc -n bgp-demo
 oc get vmi demo-vm -n bgp-demo -o wide
 ```
 
-### 6. Cleanup (order matters)
+### 7. Cleanup (order matters)
 
 **Goal:** remove cluster objects first, then AWS (stops Route Server $/hr). **Done when:** CRs gone and Route Server / IAM deleted; optional: metal pool deleted.
 
