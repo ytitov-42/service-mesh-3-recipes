@@ -363,10 +363,27 @@ EOF
 
   ok "OpenShift Virtualization Available"
 
+  # KubeVirt sets kubevirt.io/schedulable=true on virt-capable nodes (metal on ROSA).
+  # We never set that label ourselves. Without it the VM stays Pending with no IP — stop here.
+  info "waiting for at least one node with kubevirt.io/schedulable=true"
+  for _ in $(seq 1 "$WAIT_ATTEMPTS"); do
+    if oc get nodes -l kubevirt.io/schedulable=true --no-headers 2>/dev/null | grep -q .; then
+      break
+    fi
+    info "no schedulable virt node yet"
+    sleep "$WAIT_INTERVAL"
+  done
   if ! oc get nodes -l kubevirt.io/schedulable=true --no-headers 2>/dev/null | grep -q .; then
-    warn "no node is kubevirt.io/schedulable=true yet — metal nodes must finish becoming schedulable"
-    warn "the VM may stay Pending until that label appears (CNV on ROSA needs *.metal)"
+    oc get nodes -L node.kubernetes.io/instance-type,kubevirt.io/schedulable,bgp_router || true
+    info "CNV normally sets kubevirt.io/schedulable=true on *.metal workers."
+    info "Manual workaround on a metal node (replace <metal-node-name>):"
+    info "  oc get nodes -L node.kubernetes.io/instance-type,kubevirt.io/schedulable"
+    info "  oc label node <metal-node-name> kubevirt.io/schedulable=true --overwrite"
+    info "Then re-run:  ./03-cluster-deploy.sh --yes"
+    info "Networking only (no VM):  ./03-cluster-deploy.sh --yes --skip-vm"
+    fail "no node has kubevirt.io/schedulable=true — add metal workers or set the label as above"
   fi
+  ok "virt-schedulable node(s) present"
 }
 
 # ---------------------------------------------------------------------------- VM
