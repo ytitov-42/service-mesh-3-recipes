@@ -161,60 +161,186 @@ TGW_RTB_ID=$(aws ec2 describe-transit-gateway-attachments --region "$REGION" \
   || fail "attachment $TGW_ATTACHMENT_ID has no associated TGW route table"
 ok "TGW route table: $TGW_RTB_ID"
 
+# aws_capture <aws-args...>
+# Stdout → AWS_CAPTURE_OUT. Stderr → AWS_CAPTURE_ERR. Returns the aws status.
+# Call from `if` so a nonzero status does not trip `set -e` before the caller fails closed.
+aws_capture() {
+  local err
+  err=$(mktemp)
+  if AWS_CAPTURE_OUT=$(aws "$@" 2>"$err"); then
+    AWS_CAPTURE_RC=0
+  else
+    AWS_CAPTURE_RC=$?
+  fi
+  AWS_CAPTURE_ERR=$(tr '\n' ' ' <"$err" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+  rm -f "$err"
+  return "$AWS_CAPTURE_RC"
+}
+
+# tgw_exact_route <cidr> <tgw-rtb>
+# Sets TGW_ROUTE_KIND=absent|present, TGW_ROUTE_STATE, TGW_ROUTE_ATT.
+# Search errors fail the script. Empty attachment is present-with-no-attachment, not absent.
+tgw_exact_route() {
+  local cidr="$1" rtb="$2" line dest state att
+  local -a rows=()
+  if ! aws_capture ec2 search-transit-gateway-routes --region "$REGION" \
+      --transit-gateway-route-table-id "$rtb" \
+      --filters "Name=route-search.exact-match,Values=${cidr}" \
+      --query 'Routes[].[DestinationCidrBlock,State,TransitGatewayAttachments[0].TransitGatewayAttachmentId]' \
+      --output text; then
+    fail "search-transit-gateway-routes failed for $cidr on $rtb — not creating${AWS_CAPTURE_ERR:+ ($AWS_CAPTURE_ERR)}"
+  fi
+  while IFS= read -r line; do
+    case "$line" in
+      *[![:space:]]*) rows+=("$line") ;;
+    esac
+  done <<< "$AWS_CAPTURE_OUT"
+  # A null projection is "no row". A route row always carries a destination.
+  if [ "${#rows[@]}" -eq 0 ] || { [ "${#rows[@]}" -eq 1 ] && [ "${rows[0]}" = "None" ]; }; then
+    TGW_ROUTE_KIND=absent
+    TGW_ROUTE_STATE=
+    TGW_ROUTE_ATT=
+    return 0
+  fi
+  if [ "${#rows[@]}" -ne 1 ]; then
+    fail "search-transit-gateway-routes returned ${#rows[@]} exact matches for $cidr on $rtb — refusing to create"
+  fi
+  read -r dest state att <<< "${rows[0]}"
+  case "$dest" in None|null) dest="" ;; esac
+  case "$state" in None|null) state="" ;; esac
+  case "$att" in None|null) att="" ;; esac
+  if [ "$dest" != "$cidr" ]; then
+    fail "exact-match search for $cidr on $rtb returned destination '${dest:-empty}' — refusing to create"
+  fi
+  TGW_ROUTE_KIND=present
+  TGW_ROUTE_STATE=$state
+  TGW_ROUTE_ATT=$att
+}
+
+# 0 when the last tgw_exact_route hit is active|pending on attachment $1.
+tgw_exact_is_wanted() {
+  local want="$1" st
+  [ "${TGW_ROUTE_KIND:-}" = "present" ] || return 1
+  st=$(printf '%s' "${TGW_ROUTE_STATE:-}" | tr '[:upper:]' '[:lower:]')
+  case "$st" in
+    active|pending) ;;
+    *) return 1 ;;
+  esac
+  [ -n "${TGW_ROUTE_ATT:-}" ] && [ "$TGW_ROUTE_ATT" = "$want" ]
+}
+
 # ensure_tgw_static <cidr> <attachment> <tgw-rtb>
-# Idempotent: exact-match lookup only. Wrong attachment fails closed (no replace).
+# Absent prefix → create. active|pending on the wanted attachment → no-op.
+# Blackhole, other/empty attachment, or any other state → fail, do not create.
 ensure_tgw_static() {
   local cidr="$1" att="$2" rtb="$3"
-  local target
-  target=$(aws ec2 search-transit-gateway-routes --region "$REGION" \
-    --transit-gateway-route-table-id "$rtb" \
-    --filters "Name=route-search.exact-match,Values=${cidr}" \
-    --query "Routes[0].TransitGatewayAttachments[0].TransitGatewayAttachmentId" \
-    --output text 2>/dev/null || echo None)
-
-  if [ -n "$target" ] && [ "$target" != "None" ] && [ "$target" != "null" ]; then
-    if [ "$target" = "$att" ]; then
-      ok "TGW static $cidr already → $att"
-      return 0
-    fi
-    fail "TGW static $cidr exists → $target (wanted $att) — refusing to replace"
+  tgw_exact_route "$cidr" "$rtb"
+  if [ "$TGW_ROUTE_KIND" = "absent" ]; then
+    info "creating TGW static $cidr → $att on $rtb"
+    # No stdout redirect: run's [dry] line must stay visible.
+    run aws ec2 create-transit-gateway-route --region "$REGION" \
+      --destination-cidr-block "$cidr" \
+      --transit-gateway-route-table-id "$rtb" \
+      --transit-gateway-attachment-id "$att"
+    return 0
   fi
-
-  info "creating TGW static $cidr → $att on $rtb"
-  # No stdout redirect: run's [dry] line must stay visible.
-  run aws ec2 create-transit-gateway-route --region "$REGION" \
-    --destination-cidr-block "$cidr" \
-    --transit-gateway-route-table-id "$rtb" \
-    --transit-gateway-attachment-id "$att"
+  if tgw_exact_is_wanted "$att"; then
+    ok "TGW static $cidr already → $att"
+    return 0
+  fi
+  fail "TGW exact-match $cidr on $rtb is state=${TGW_ROUTE_STATE:-empty} attachment=${TGW_ROUTE_ATT:-empty} (wanted $att active or pending) — refusing to create"
 }
 
 # ensure_vpc_route_to_tgw <cidr> <rtb> <tgw>
-# Idempotent: matching TGW hop is a no-op; any other next hop fails closed.
+# describe-route-tables errors fail closed (never "no route").
+# Matching TGW hop → no-op. Any other same-CIDR route → fail, do not create.
 ensure_vpc_route_to_tgw() {
   local cidr="$1" rtb="$2" tgw="$3"
-  local hop other
-  hop=$(aws ec2 describe-route-tables --region "$REGION" --route-table-ids "$rtb" \
-    --query "RouteTables[0].Routes[?DestinationCidrBlock=='${cidr}'] | [0].TransitGatewayId" \
-    --output text 2>/dev/null || echo None)
-  if [ -n "$hop" ] && [ "$hop" != "None" ] && [ "$hop" != "null" ]; then
-    if [ "$hop" = "$tgw" ]; then
-      ok "VPC $rtb already has $cidr → $tgw"
-      return 0
-    fi
-    fail "VPC $rtb has $cidr → $hop (wanted $tgw) — refusing to replace"
+  local line dest hop saw
+  if ! aws_capture ec2 describe-route-tables --region "$REGION" --route-table-ids "$rtb" \
+      --query "RouteTables[0].Routes[?DestinationCidrBlock=='${cidr}'].[DestinationCidrBlock,TransitGatewayId]" \
+      --output text; then
+    fail "describe-route-tables failed for $rtb — refusing to create $cidr${AWS_CAPTURE_ERR:+ ($AWS_CAPTURE_ERR)}"
   fi
-  # Route might exist with a different target type (igw/nat/eni)
-  other=$(aws ec2 describe-route-tables --region "$REGION" --route-table-ids "$rtb" \
-    --query "RouteTables[0].Routes[?DestinationCidrBlock=='${cidr}'] | length(@)" \
-    --output text 2>/dev/null || echo 0)
-  if [ "${other:-0}" -gt 0 ] 2>/dev/null; then
+  case "$(printf '%s' "$AWS_CAPTURE_OUT" | tr -d '[:space:]')" in
+    None|null)
+      fail "describe-route-tables returned no route table for $rtb — refusing to create $cidr"
+      ;;
+  esac
+  saw=0
+  while IFS= read -r line; do
+    case "$line" in
+      *[![:space:]]*) ;;
+      *) continue ;;
+    esac
+    saw=1
+    read -r dest hop <<< "$line"
+    case "$hop" in None|null) hop="" ;; esac
+    if [ "$dest" != "$cidr" ]; then
+      fail "describe-route-tables for $rtb returned destination '${dest:-empty}' while checking $cidr — refusing to create"
+    fi
+    if [ "$hop" = "$tgw" ]; then
+      continue
+    fi
+    if [ -n "$hop" ]; then
+      fail "VPC $rtb has $cidr → $hop (wanted $tgw) — refusing to replace"
+    fi
     fail "VPC $rtb already has $cidr with a non-TGW next hop — refusing to replace"
+  done <<< "$AWS_CAPTURE_OUT"
+  if [ "$saw" -eq 1 ]; then
+    ok "VPC $rtb already has $cidr → $tgw"
+    return 0
   fi
   info "creating VPC route $cidr → $tgw on $rtb"
   run aws ec2 create-route --region "$REGION" \
     --route-table-id "$rtb" \
     --destination-cidr-block "$cidr" \
     --transit-gateway-id "$tgw"
+}
+
+# Every RTB in RTBS must carry each remote CIDR to TGW_ID. One miss fails that CIDR.
+postcheck_remote_routes() {
+  local cidr rtb line tok missing checked tokens bad got
+  for cidr in $REMOTE_CIDRS; do
+    [ -z "$cidr" ] && continue
+    missing=0
+    checked=0
+    for rtb in $RTBS; do
+      [ -z "$rtb" ] && continue
+      checked=$((checked + 1))
+      if ! aws_capture ec2 describe-route-tables --region "$REGION" --route-table-ids "$rtb" \
+          --query "RouteTables[0].Routes[?DestinationCidrBlock=='${cidr}'].TransitGatewayId" \
+          --output text; then
+        warn "describe-route-tables failed for $rtb while checking $cidr${AWS_CAPTURE_ERR:+ ($AWS_CAPTURE_ERR)}"
+        missing=$((missing + 1))
+        continue
+      fi
+      tokens=0
+      bad=0
+      while IFS= read -r line; do
+        case "$line" in
+          *[![:space:]]*) ;;
+          *) continue ;;
+        esac
+        for tok in $line; do
+          tokens=$((tokens + 1))
+          [ "$tok" = "$TGW_ID" ] || bad=1
+        done
+      done <<< "$AWS_CAPTURE_OUT"
+      if [ "$tokens" -ge 1 ] && [ "$bad" -eq 0 ]; then
+        continue
+      fi
+      got=$(printf '%s' "$AWS_CAPTURE_OUT" | tr '\t\n' ' ' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+      warn "remote $cidr on $rtb → ${got:-empty} (wanted $TGW_ID)"
+      missing=$((missing + 1))
+    done
+    if [ "$checked" -gt 0 ] && [ "$missing" -eq 0 ]; then
+      ok "remote $cidr → $TGW_ID in all $checked table(s)"
+    else
+      [ "$checked" -eq 0 ] && warn "remote $cidr: no route tables in RTBS"
+      FAILED=$((FAILED + 1))
+    fi
+  done
 }
 
 step "Wire TGW static: $CUDN_CIDR → $TGW_ATTACHMENT_ID"
@@ -237,20 +363,19 @@ fi
 
 step "Post-check"
 FAILED=0
-# TGW static present
-tgw_hop=$(aws ec2 search-transit-gateway-routes --region "$REGION" \
-  --transit-gateway-route-table-id "$TGW_RTB_ID" \
-  --filters "Name=route-search.exact-match,Values=${CUDN_CIDR}" \
-  --query "Routes[0].TransitGatewayAttachments[0].TransitGatewayAttachmentId" \
-  --output text 2>/dev/null || echo None)
-if [ "$tgw_hop" = "$TGW_ATTACHMENT_ID" ]; then
+# Dry-run may excuse a missing TGW route only when that prefix is truly absent.
+# Blackhole, wrong/empty attachment, other state, or a search error still fails.
+tgw_exact_route "$CUDN_CIDR" "$TGW_RTB_ID"
+if tgw_exact_is_wanted "$TGW_ATTACHMENT_ID"; then
   ok "TGW route $CUDN_CIDR → $TGW_ATTACHMENT_ID"
+elif [ "$TGW_ROUTE_KIND" = "absent" ] && [ "$DRY_RUN" = "true" ]; then
+  warn "dry-run: TGW route not created (expected)"
+elif [ "$TGW_ROUTE_KIND" = "absent" ]; then
+  warn "TGW route $CUDN_CIDR absent on $TGW_RTB_ID"
+  FAILED=$((FAILED+1))
 else
-  if [ "$DRY_RUN" = "true" ]; then
-    warn "dry-run: TGW route not created (expected)"
-  else
-    warn "TGW route check failed (got $tgw_hop)"; FAILED=$((FAILED+1))
-  fi
+  warn "TGW route check failed (state=${TGW_ROUTE_STATE:-empty} attachment=${TGW_ROUTE_ATT:-empty}, wanted $TGW_ATTACHMENT_ID)"
+  FAILED=$((FAILED+1))
 fi
 
 # CUDN still in VPC RTBs (must remain). Does not associate CUDN or disable RS propagation.
@@ -264,18 +389,7 @@ done
 [ "$CUDN_IN" -gt 0 ] && ok "CUDN still in $CUDN_IN VPC RTB(s)" || { warn "CUDN missing from VPC RTBs"; FAILED=$((FAILED+1)); }
 
 if [ -n "${REMOTE_CIDRS:-}" ] && [ "$DRY_RUN" != "true" ]; then
-  for CIDR in $REMOTE_CIDRS; do
-    [ -z "$CIDR" ] && continue
-    found=0
-    for RTB in $RTBS; do
-      hop=$(aws ec2 describe-route-tables --region "$REGION" --route-table-ids "$RTB" \
-        --query "RouteTables[0].Routes[?DestinationCidrBlock=='${CIDR}'].TransitGatewayId" \
-        --output text 2>/dev/null || true)
-      [ "$hop" = "$TGW_ID" ] && found=$((found+1))
-    done
-    [ "$found" -gt 0 ] && ok "remote $CIDR → TGW in $found table(s)" \
-      || { warn "remote $CIDR not found → $TGW_ID"; FAILED=$((FAILED+1)); }
-  done
+  postcheck_remote_routes
 fi
 
 [ "$FAILED" -eq 0 ] || fail "post-check had $FAILED failure(s)"
