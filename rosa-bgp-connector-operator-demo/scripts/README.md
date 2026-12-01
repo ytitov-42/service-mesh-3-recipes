@@ -46,6 +46,9 @@ When you finish:
                                                          ▼
                                                   04-verify.sh
                                                          │
+                                    optional             ▼
+                              07-tgw-aws.sh ◄── (after 04, AWS CloudShell)
+                                                         │
                                                          ▼
                                               06-report-network.sh
                                                          │
@@ -53,8 +56,7 @@ When you finish:
                                               05-demo-reachability.sh
 ```
 
-**Main demo path:** **01 → 02 → 03 → 04**. Optional **06** report summary; **05** for the live ping/curl; **90 → 91** to tear down.
-Optional **07** wires AWS TGW static + VPC return routes (after 04).
+**Main demo path:** **01 → 02 → 03 → 04**. Optional **07** (TGW after 04); **06** report; **05** live ping/curl; **90 → 91** tear down.
 
 | Script | Who / where | Needs | Does |
 |---|---|---|---|
@@ -247,7 +249,51 @@ This will:
 
 `--diagnose` (also auto-runs after any verify failure) explains VPC associated CIDR vs subnet `local` routes, neighbouring TGW routes, virt-schedulable nodes, UDN labels, VMI/IPAMClaim, BGP sessions, and SourceDestCheck.
 
-### 5. Network report (`06`) — optional
+### 5. TGW wiring (`07`) — optional
+
+**Goal:** after `04` is green (CUDN already in VPC route tables via Route Server), wire AWS Transit Gateway so remote networks can reach the CUDN prefix. **Done when:** TGW has a static route `CUDN_CIDR` → the ROSA VPC attachment, and (if configured) each remote CIDR is on the VPC route tables → TGW.
+
+**Who / where:** AWS owner — **AWS CloudShell** (same account/Region as the VPC). Needs `config.env` + `state/handback.env` from `02`. No `oc`.
+
+**`config.env` — what changed vs before (`01`–`04`):**
+
+Unchanged: `CLUSTER_NAME`, `REGION`, `CUDN_CIDR`, ASNs, and the rest of the existing demo settings.
+
+New optional knobs (only for `07`):
+
+```bash
+TGW_ID=""           # empty = auto-discover if exactly one TGW attachment on the VPC
+REMOTE_CIDRS=""     # space/comma list of remote prefixes → TGW in VPC RTBs
+                    # e.g. REMOTE_CIDRS="10.1.0.0/16 172.16.0.0/12"
+```
+
+Leave both empty to only install the TGW static route `CUDN → VPC attachment`. Overrides: `--tgw-id`, `--remote-cidrs`.
+
+```bash
+./07-tgw-aws.sh --dry-run --yes          # preview (prints what would change)
+./07-tgw-aws.sh --yes                    # apply
+# ./07-tgw-aws.sh --dry-run --yes --tgw-id tgw-… --remote-cidrs "a.b.c.0/24,…"
+```
+
+**What it does**
+
+1. Fails if `CUDN_CIDR` is a VPC-associated CIDR, or is missing from VPC RTBs via Route Server (TGW cannot invent the overlay route).
+2. Discovers the TGW attached to the ROSA VPC (or uses `TGW_ID` / `--tgw-id` when empty would be ambiguous).
+3. Ensures a **static** TGW route: `CUDN_CIDR` → that VPC attachment.
+4. If `REMOTE_CIDRS` is set: ensures each prefix on the VPC route tables → TGW.
+
+**What to expect**
+
+| Situation | Output |
+|---|---|
+| Already correct | `[ ok ] … already …` |
+| Missing (dry-run) | `creating …` then `[dry] aws ec2 create-…` (no change) |
+| Missing (apply) | same creates for real |
+| Wrong next hop / conflict | `[FAIL]` — no silent replace |
+
+Does **not** create a TGW or VPC attachment, change security groups, or set a Direct Connect allowed prefix (still manual if you need on-prem via DX).
+
+### 6. Network report (`06`) — optional
 
 **Goal:** human-readable summary of what was set (OpenShift objects ↔ addresses ↔ AWS). **Done when:** stdout lists CUDN, VM IP, BGP path, and Route Server / route tables. Safe to paste into notes or email.
 
@@ -258,7 +304,7 @@ This will:
 
 Uses `oc` when logged in; adds the AWS section when credentials + `handback.env` are available. Not a pass/fail checker — that remains `04`.
 
-### 6. Demo reachability (`05`)
+### 7. Demo reachability (`05`)
 
 **Goal:** prove VPC → VM L3 reachability (no Service/NAT). **Done when:** ping/curl from the VPC test client to the VM IP succeed.
 
@@ -294,7 +340,7 @@ oc get svc -n bgp-demo
 oc get vmi demo-vm -n bgp-demo -o wide
 ```
 
-### 7. Cleanup (order matters)
+### 8. Cleanup (order matters)
 
 **Goal:** remove cluster objects first, then AWS (stops Route Server $/hr). **Done when:** CRs gone and Route Server / IAM deleted; optional: metal pool deleted.
 
@@ -353,7 +399,8 @@ Keep these in mind if you fork or debug older copies:
 
 ## Not automated on purpose
 
-- Direct Connect allowed prefix for on-prem (TGW static CUDN route is `07-tgw-aws.sh`)
+- Direct Connect allowed prefix for on-prem (use `07-tgw-aws.sh` for the TGW static CUDN route; DX allow-list remains manual)
+- Creating a Transit Gateway or attaching the VPC to one (`07` only wires routes on an existing attachment)
 - Attaching an SSM instance profile during `02` (use `05 --ensure-ssm-profile`)
 - Reverting FRR on the cluster network (another rollout)
 
