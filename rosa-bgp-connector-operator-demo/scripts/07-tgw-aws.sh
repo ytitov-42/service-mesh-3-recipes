@@ -160,3 +160,124 @@ TGW_RTB_ID=$(aws ec2 describe-transit-gateway-attachments --region "$REGION" \
 [ -n "$TGW_RTB_ID" ] && [ "$TGW_RTB_ID" != "None" ] \
   || fail "attachment $TGW_ATTACHMENT_ID has no associated TGW route table"
 ok "TGW route table: $TGW_RTB_ID"
+
+# ensure_tgw_static <cidr> <attachment> <tgw-rtb>
+# Idempotent: exact-match lookup only. Wrong attachment fails closed (no replace).
+ensure_tgw_static() {
+  local cidr="$1" att="$2" rtb="$3"
+  local target
+  target=$(aws ec2 search-transit-gateway-routes --region "$REGION" \
+    --transit-gateway-route-table-id "$rtb" \
+    --filters "Name=route-search.exact-match,Values=${cidr}" \
+    --query "Routes[0].TransitGatewayAttachments[0].TransitGatewayAttachmentId" \
+    --output text 2>/dev/null || echo None)
+
+  if [ -n "$target" ] && [ "$target" != "None" ] && [ "$target" != "null" ]; then
+    if [ "$target" = "$att" ]; then
+      ok "TGW static $cidr already → $att"
+      return 0
+    fi
+    fail "TGW static $cidr exists → $target (wanted $att) — refusing to replace"
+  fi
+
+  info "creating TGW static $cidr → $att on $rtb"
+  # No stdout redirect: run's [dry] line must stay visible.
+  run aws ec2 create-transit-gateway-route --region "$REGION" \
+    --destination-cidr-block "$cidr" \
+    --transit-gateway-route-table-id "$rtb" \
+    --transit-gateway-attachment-id "$att"
+}
+
+# ensure_vpc_route_to_tgw <cidr> <rtb> <tgw>
+# Idempotent: matching TGW hop is a no-op; any other next hop fails closed.
+ensure_vpc_route_to_tgw() {
+  local cidr="$1" rtb="$2" tgw="$3"
+  local hop other
+  hop=$(aws ec2 describe-route-tables --region "$REGION" --route-table-ids "$rtb" \
+    --query "RouteTables[0].Routes[?DestinationCidrBlock=='${cidr}'] | [0].TransitGatewayId" \
+    --output text 2>/dev/null || echo None)
+  if [ -n "$hop" ] && [ "$hop" != "None" ] && [ "$hop" != "null" ]; then
+    if [ "$hop" = "$tgw" ]; then
+      ok "VPC $rtb already has $cidr → $tgw"
+      return 0
+    fi
+    fail "VPC $rtb has $cidr → $hop (wanted $tgw) — refusing to replace"
+  fi
+  # Route might exist with a different target type (igw/nat/eni)
+  other=$(aws ec2 describe-route-tables --region "$REGION" --route-table-ids "$rtb" \
+    --query "RouteTables[0].Routes[?DestinationCidrBlock=='${cidr}'] | length(@)" \
+    --output text 2>/dev/null || echo 0)
+  if [ "${other:-0}" -gt 0 ] 2>/dev/null; then
+    fail "VPC $rtb already has $cidr with a non-TGW next hop — refusing to replace"
+  fi
+  info "creating VPC route $cidr → $tgw on $rtb"
+  run aws ec2 create-route --region "$REGION" \
+    --route-table-id "$rtb" \
+    --destination-cidr-block "$cidr" \
+    --transit-gateway-id "$tgw"
+}
+
+step "Wire TGW static: $CUDN_CIDR → $TGW_ATTACHMENT_ID"
+confirm "Create/verify TGW static route $CUDN_CIDR → $TGW_ATTACHMENT_ID?" || fail "aborted"
+ensure_tgw_static "$CUDN_CIDR" "$TGW_ATTACHMENT_ID" "$TGW_RTB_ID"
+
+step "Wire VPC return routes (REMOTE_CIDRS → TGW)"
+if [ -z "${REMOTE_CIDRS:-}" ]; then
+  warn "REMOTE_CIDRS empty — skipping VPC→TGW return routes (TGW static for CUDN still applied)"
+else
+  confirm "Create/verify VPC routes for remotes [$REMOTE_CIDRS] → $TGW_ID?" || fail "aborted"
+  for CIDR in $REMOTE_CIDRS; do
+    [ -z "$CIDR" ] && continue
+    for RTB in $RTBS; do
+      [ -z "$RTB" ] && continue
+      ensure_vpc_route_to_tgw "$CIDR" "$RTB" "$TGW_ID"
+    done
+  done
+fi
+
+step "Post-check"
+FAILED=0
+# TGW static present
+tgw_hop=$(aws ec2 search-transit-gateway-routes --region "$REGION" \
+  --transit-gateway-route-table-id "$TGW_RTB_ID" \
+  --filters "Name=route-search.exact-match,Values=${CUDN_CIDR}" \
+  --query "Routes[0].TransitGatewayAttachments[0].TransitGatewayAttachmentId" \
+  --output text 2>/dev/null || echo None)
+if [ "$tgw_hop" = "$TGW_ATTACHMENT_ID" ]; then
+  ok "TGW route $CUDN_CIDR → $TGW_ATTACHMENT_ID"
+else
+  if [ "$DRY_RUN" = "true" ]; then
+    warn "dry-run: TGW route not created (expected)"
+  else
+    warn "TGW route check failed (got $tgw_hop)"; FAILED=$((FAILED+1))
+  fi
+fi
+
+# CUDN still in VPC RTBs (must remain). Does not associate CUDN or disable RS propagation.
+CUDN_IN=0
+for RTB in $RTBS; do
+  [ -z "$RTB" ] && continue
+  aws ec2 describe-route-tables --region "$REGION" --route-table-ids "$RTB" \
+    --query "RouteTables[].Routes[?DestinationCidrBlock=='${CUDN_CIDR}']" \
+    --output text 2>/dev/null | grep -q . && CUDN_IN=$((CUDN_IN+1)) || true
+done
+[ "$CUDN_IN" -gt 0 ] && ok "CUDN still in $CUDN_IN VPC RTB(s)" || { warn "CUDN missing from VPC RTBs"; FAILED=$((FAILED+1)); }
+
+if [ -n "${REMOTE_CIDRS:-}" ] && [ "$DRY_RUN" != "true" ]; then
+  for CIDR in $REMOTE_CIDRS; do
+    [ -z "$CIDR" ] && continue
+    found=0
+    for RTB in $RTBS; do
+      hop=$(aws ec2 describe-route-tables --region "$REGION" --route-table-ids "$RTB" \
+        --query "RouteTables[0].Routes[?DestinationCidrBlock=='${CIDR}'].TransitGatewayId" \
+        --output text 2>/dev/null || true)
+      [ "$hop" = "$TGW_ID" ] && found=$((found+1))
+    done
+    [ "$found" -gt 0 ] && ok "remote $CIDR → TGW in $found table(s)" \
+      || { warn "remote $CIDR not found → $TGW_ID"; FAILED=$((FAILED+1)); }
+  done
+fi
+
+[ "$FAILED" -eq 0 ] || fail "post-check had $FAILED failure(s)"
+ok "TGW AWS wiring looks good"
+info "Next (out of scope for 07): DX allow-list $CUDN_CIDR, ExpressRoute/Azure routes, then ping the VM"

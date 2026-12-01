@@ -353,7 +353,7 @@ Keep these in mind if you fork or debug older copies:
 
 ## Not automated on purpose
 
-- Transit Gateway static route / Direct Connect allowed prefix for on-prem
+- Direct Connect allowed prefix for on-prem (TGW static CUDN route is `07-tgw-aws.sh`)
 - Attaching an SSM instance profile during `02` (use `05 --ensure-ssm-profile`)
 - Reverting FRR on the cluster network (another rollout)
 
