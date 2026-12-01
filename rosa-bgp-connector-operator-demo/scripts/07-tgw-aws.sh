@@ -57,5 +57,64 @@ require_aws
 : "${RS_ID:?handback.env missing RS_ID — re-run 02}"
 : "${REGION:?}"
 
-step "Stub OK — implement preflight next"
-info "VPC=$VPC_ID RS=$RS_ID CUDN=$CUDN_CIDR TGW=${TGW_ID:-<auto>} remotes=${REMOTE_CIDRS:-<none>}"
+step "Preflight: CUDN must not be a VPC CIDR"
+
+VPC_CIDRS=$(aws ec2 describe-vpcs --region "$REGION" --vpc-ids "$VPC_ID" \
+  --query 'Vpcs[0].CidrBlockAssociationSet[].CidrBlock' --output text 2>/dev/null \
+  | tr '\t' ' ')
+[ -n "$VPC_CIDRS" ] || fail "could not read CIDR associations for $VPC_ID"
+info "VPC associated CIDR(s): $VPC_CIDRS"
+for c in $VPC_CIDRS; do
+  refuse_overlap "$CUDN_CIDR" "$c" \
+    "CUDN $CUDN_CIDR overlaps VPC CIDR $c — never associate CUDN as VPC CIDR; pick another CUDN_CIDR"
+done
+# Exact membership: CUDN equal to an associated block is also forbidden even if overlap helper is weird
+for c in $VPC_CIDRS; do
+  [ "$c" = "$CUDN_CIDR" ] && fail "CUDN $CUDN_CIDR is associated on the VPC — remove that association; TGW needs RS→ENI, not local"
+done
+ok "CUDN is not a VPC-associated CIDR"
+
+step "Preflight: Route Server propagation + CUDN in VPC route tables"
+
+RTBS="${ROUTE_TABLES:-}"
+if [ -z "$(echo "$RTBS" | xargs)" ]; then
+  RTBS=$(aws ec2 describe-route-tables --region "$REGION" \
+    --filters "Name=vpc-id,Values=$VPC_ID" \
+    --query 'RouteTables[].RouteTableId' --output text | tr '\t' ' ')
+fi
+[ -n "$(echo "$RTBS" | xargs)" ] || fail "no route tables found for $VPC_ID"
+info "checking route tables: $RTBS"
+
+PROP_OK=0
+for RTB in $RTBS; do
+  [ -z "$RTB" ] && continue
+  en=$(aws ec2 get-route-server-propagations --region "$REGION" \
+    --route-server-id "$RS_ID" \
+    --query "RouteServerPropagations[?RouteTableId=='$RTB'] | length(@)" \
+    --output text 2>/dev/null || echo 0)
+  if [ "${en:-0}" -gt 0 ] 2>/dev/null; then
+    PROP_OK=$((PROP_OK+1))
+  else
+    warn "no Route Server propagation for $RTB on $RS_ID"
+  fi
+done
+[ "$PROP_OK" -gt 0 ] || fail "no Route Server propagation on checked tables — re-run 02-aws-setup.sh"
+
+CUDN_IN=0
+for RTB in $RTBS; do
+  [ -z "$RTB" ] && continue
+  if aws ec2 describe-route-tables --region "$REGION" --route-table-ids "$RTB" \
+       --query "RouteTables[].Routes[?DestinationCidrBlock=='${CUDN_CIDR}']" \
+       --output text 2>/dev/null | grep -q .; then
+    CUDN_IN=$((CUDN_IN+1))
+    # Show next hop for operator confidence (ENI / gateway fields)
+    hop=$(aws ec2 describe-route-tables --region "$REGION" --route-table-ids "$RTB" \
+      --query "RouteTables[0].Routes[?DestinationCidrBlock=='${CUDN_CIDR}'] | [0].[NetworkInterfaceId,GatewayId,Origin]" \
+      --output text 2>/dev/null || true)
+    info "$RTB has $CUDN_CIDR → $hop"
+  fi
+done
+[ "$CUDN_IN" -gt 0 ] || fail_ref \
+  "$CUDN_CIDR not present in VPC route tables — fix BGP/RS first (02/03/04); TGW cannot invent the overlay route" \
+  "../rosa-bgp-vm-direct-reachability-runbook.md"
+ok "CUDN present in $CUDN_IN route table(s) (Route Server path)"
