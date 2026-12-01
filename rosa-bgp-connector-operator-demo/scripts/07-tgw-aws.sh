@@ -118,3 +118,45 @@ done
   "$CUDN_CIDR not present in VPC route tables — fix BGP/RS first (02/03/04); TGW cannot invent the overlay route" \
   "../rosa-bgp-vm-direct-reachability-runbook.md"
 ok "CUDN present in $CUDN_IN route table(s) (Route Server path)"
+
+step "Discover Transit Gateway and VPC attachment"
+
+ATT_COUNT=$(aws ec2 describe-transit-gateway-vpc-attachments --region "$REGION" \
+  --filters "Name=vpc-id,Values=$VPC_ID" "Name=state,Values=available" \
+  --query 'length(TransitGatewayVpcAttachments)' --output text)
+
+if [ -z "${TGW_ID}" ]; then
+  case "${ATT_COUNT:-0}" in
+    1)
+      TGW_ID=$(aws ec2 describe-transit-gateway-vpc-attachments --region "$REGION" \
+        --filters "Name=vpc-id,Values=$VPC_ID" "Name=state,Values=available" \
+        --query 'TransitGatewayVpcAttachments[0].TransitGatewayId' --output text)
+      ok "auto-discovered TGW $TGW_ID"
+      ;;
+    0) fail "no available TGW VPC attachment for $VPC_ID — create/attach a TGW first, or pass --tgw-id" ;;
+    *)
+      aws ec2 describe-transit-gateway-vpc-attachments --region "$REGION" \
+        --filters "Name=vpc-id,Values=$VPC_ID" "Name=state,Values=available" \
+        --query 'TransitGatewayVpcAttachments[].[TransitGatewayId,TransitGatewayAttachmentId,State]' \
+        --output table || true
+      fail "multiple TGW attachments for $VPC_ID — pass --tgw-id / set TGW_ID"
+      ;;
+  esac
+else
+  info "using TGW_ID=$TGW_ID"
+fi
+
+TGW_ATTACHMENT_ID=$(aws ec2 describe-transit-gateway-vpc-attachments --region "$REGION" \
+  --filters "Name=vpc-id,Values=$VPC_ID" "Name=transit-gateway-id,Values=$TGW_ID" "Name=state,Values=available" \
+  --query 'TransitGatewayVpcAttachments[0].TransitGatewayAttachmentId' --output text)
+[ -n "$TGW_ATTACHMENT_ID" ] && [ "$TGW_ATTACHMENT_ID" != "None" ] \
+  || fail "no available attachment for VPC $VPC_ID on $TGW_ID"
+ok "VPC attachment: $TGW_ATTACHMENT_ID"
+
+# Route table associated with this attachment
+TGW_RTB_ID=$(aws ec2 describe-transit-gateway-attachments --region "$REGION" \
+  --transit-gateway-attachment-ids "$TGW_ATTACHMENT_ID" \
+  --query 'TransitGatewayAttachments[0].Association.TransitGatewayRouteTableId' --output text)
+[ -n "$TGW_RTB_ID" ] && [ "$TGW_RTB_ID" != "None" ] \
+  || fail "attachment $TGW_ATTACHMENT_ID has no associated TGW route table"
+ok "TGW route table: $TGW_RTB_ID"
