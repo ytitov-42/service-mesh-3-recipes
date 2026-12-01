@@ -4,7 +4,7 @@
 
 **Goal:** Add an optional AWS CloudShell script that validates CUDN is learned via Route Server (not as VPC CIDR) and idempotently wires TGW static + VPC return routes for remote CIDRs.
 
-**Architecture:** Single bash script `07-tgw-aws.sh` following `02-aws-setup.sh` patterns (`lib/common.sh`, `--dry-run` / `--yes`, fail-closed). Discovers TGW from the ROSA VPC attachment when unique; takes optional `TGW_ID` / `REMOTE_CIDRS` from `config.env` or flags. Does not create TGWs or touch DX/Azure.
+**Architecture:** Single bash script `07-tgw-aws.sh` following `02-aws-setup.sh` patterns (`lib/common.sh`, `--dry-run` / `--yes`, fail-closed). Discovers TGW from the ROSA VPC attachment when unique; takes optional `TGW_ID` / `REMOTE_CIDRS` from `config.env` or flags. Does not create TGWs or configure DX allow-lists.
 
 **Tech Stack:** bash, AWS CLI v2 (`ec2` Transit Gateway + route-table APIs), existing `rosa-bgp-connector-operator-demo/scripts/lib/common.sh`.
 
@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- AWS-only: no DX allow-list, no Azure/ExpressRoute, no TGW/attachment creation, no SG changes, no `oc`
+- AWS-only: no DX allow-list, no TGW/attachment creation, no SG changes, no `oc`
 - Never associate `CUDN_CIDR` as a VPC secondary CIDR; never disable Route Server propagation
 - Wire by default; `--dry-run` previews only (matches `02`)
 - Fail closed on wrong next-hop / missing CUDN in RTBs / ambiguous TGW
@@ -46,7 +46,7 @@ Add after the existing addressing / names block (end of file is fine):
 ```bash
 # ---- optional Transit Gateway path (07-tgw-aws.sh) ---------------------------
 TGW_ID=""                         # Optional; empty = auto-discover unique VPC attachment
-REMOTE_CIDRS=""                   # Optional space/comma list of Azure/DC prefixes → TGW in VPC RTBs
+REMOTE_CIDRS=""                   # Optional space/comma list of remote prefixes → TGW in VPC RTBs
 ```
 
 - [ ] **Step 2: Document in README script map**
@@ -68,7 +68,7 @@ In `scripts/README.md`:
 #
 # Validates that CUDN_CIDR is learned via Route Server into VPC route tables (never as a
 # VPC CIDR), then wires: TGW static CUDN → ROSA VPC attachment; optional REMOTE_CIDRS → TGW
-# in VPC route tables. Does not create a TGW/attachment and does not touch DX/Azure.
+# in VPC route tables. Does not create a TGW/attachment. AWS-only (no DX gateway allow-list).
 #
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
@@ -469,7 +469,7 @@ fi
 
 [ "$FAILED" -eq 0 ] || fail "post-check had $FAILED failure(s)"
 ok "TGW AWS wiring looks good"
-info "Next (out of scope for 07): DX allow-list $CUDN_CIDR, ExpressRoute/Azure routes, then ping the VM"
+info "Next (out of scope for 07): if you need on-prem via DX, allow-list $CUDN_CIDR on the DX gateway, then verify reachability"
 ```
 
 - [ ] **Step 2: Dry-run smoke (needs real AWS + handback; skip offline)**
@@ -513,7 +513,7 @@ EOF
 | `--dry-run` / `--yes` / CLI overrides | Task 1 |
 | Fail on wrong next hop | Task 4 |
 | README + config knobs | Task 1 |
-| No DX/Azure/TGW create | Global + out of scope in script header |
+| No DX allow-list / TGW create | Global + out of scope in script header |
 
 Placeholder scan: removed ambiguous python ATT_COUNT branch instruction — implementer must use aws `length(...)` only.  
 Type consistency: `TGW_ID`, `TGW_ATTACHMENT_ID`, `TGW_RTB_ID`, `RTBS`, `REMOTE_CIDRS` names stable across tasks.

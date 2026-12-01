@@ -2,11 +2,11 @@
 
 Date: 2026-12-01  
 Status: approved for implementation planning  
-Scope: AWS-only (no DX allow-list, no Azure/ExpressRoute)
+Scope: AWS-only (TGW + VPC route tables; no DX gateway allow-list)
 
 ## Goal
 
-After the BGP Cloud Connector demo has advertised `CUDN_CIDR` into the ROSA VPC via Route Server, enable Transit Gateway reachability to that prefix for remote networks (e.g. Azure/DC over an existing TGW path).
+After the BGP Cloud Connector demo has advertised `CUDN_CIDR` into the ROSA VPC via Route Server, enable Transit Gateway reachability to that prefix for remote networks over an existing TGW path.
 
 The script validates prerequisites that TGW cannot invent (CUDN learned via Route Server into VPC route tables), then wires:
 
@@ -99,7 +99,6 @@ CLI overrides win over `config.env`.
 
 - Creating a Transit Gateway or VPC attachment  
 - Direct Connect gateway allow-list  
-- ExpressRoute / Azure route configuration  
 - Security group changes  
 - Cluster / `oc` operations  
 

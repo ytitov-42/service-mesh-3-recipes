@@ -5,7 +5,7 @@
 #
 # Validates that CUDN_CIDR is learned via Route Server into VPC route tables (never as a
 # VPC CIDR), then wires: TGW static CUDN → ROSA VPC attachment; optional REMOTE_CIDRS → TGW
-# in VPC route tables. Does not create a TGW/attachment and does not touch DX/Azure.
+# in VPC route tables. Does not create a TGW/attachment. AWS-only (no DX gateway allow-list).
 #
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
@@ -394,4 +394,4 @@ fi
 
 [ "$FAILED" -eq 0 ] || fail "post-check had $FAILED failure(s)"
 ok "TGW AWS wiring looks good"
-info "Next (out of scope for 07): DX allow-list $CUDN_CIDR, ExpressRoute/Azure routes, then ping the VM"
+info "Next (out of scope for 07): if you need on-prem via DX, allow-list $CUDN_CIDR on the DX gateway, then verify reachability"
