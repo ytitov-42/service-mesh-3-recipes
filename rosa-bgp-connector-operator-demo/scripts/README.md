@@ -54,6 +54,7 @@ When you finish:
 ```
 
 **Main demo path:** **01 → 02 → 03 → 04**. Optional **06** report summary; **05** for the live ping/curl; **90 → 91** to tear down.
+Optional **07** wires AWS TGW static + VPC return routes (after 04).
 
 | Script | Who / where | Needs | Does |
 |---|---|---|---|
@@ -61,6 +62,7 @@ When you finish:
 | **`02-aws-setup.sh`** | AWS owner — **AWS CloudShell** | `aws` v2 (EC2 + IAM + Route Server) | Route Server, endpoints, SG, IAM role → `state/handback.env` |
 | **`03-cluster-deploy.sh`** | cluster admin — **OpenShift Web Terminal** | `oc` (no `aws`, no `python3`) | BGP operator, CNV (if VM), BGP CRs, demo VM |
 | **`04-verify.sh`** | either | `oc` and/or `aws` | Read-only readiness check |
+| **`07-tgw-aws.sh`** | AWS owner — **AWS CloudShell** | `aws` (TGW + RTBs) | Validate CUDN via RS; static TGW `CUDN→VPC`; optional remotes → TGW |
 | **`06-report-network.sh`** | either | `oc` and/or `aws` | Read-only human summary (objects ↔ addresses ↔ AWS) |
 | `05-demo-reachability.sh` | either | `aws` (SSM) | Ping/curl VM from the VPC test client |
 | `90-cleanup-cluster.sh` | cluster admin | `oc` | Tear down cluster objects (**first**) |
@@ -351,7 +353,7 @@ Keep these in mind if you fork or debug older copies:
 
 ## Not automated on purpose
 
-- Transit Gateway static route / Direct Connect allowed prefix for on-prem
+- Direct Connect allowed prefix for on-prem (TGW static CUDN route is `07-tgw-aws.sh`)
 - Attaching an SSM instance profile during `02` (use `05 --ensure-ssm-profile`)
 - Reverting FRR on the cluster network (another rollout)
 
